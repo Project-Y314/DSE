@@ -103,8 +103,9 @@ inject.ts                             content.ts                         popup.t
   subtitle URLs/content types, buffers what it captured, and replays the buffer
   when the isolated content script announces it is ready. It also watches the
   DOM for new `<video>`/`<track>` elements.
-- `content.ts` deduplicates tracks per frame with stable FNV-1a IDs derived from
-  the URL (or file contents for uploads), persists the state, and runs a
+- `content.ts` deduplicates tracks with stable FNV-1a IDs derived from the
+  parsed cue content (so the same file captured via fetch, XHR, `<track>` or a
+  different frame origin collapses to one entry), persists the state, and runs a
   `requestAnimationFrame` loop that binary-searches the active cues using
   `video.currentTime + offset`.
 - The overlay is a Shadow DOM host (`#dualsub-overlay-host`) inserted into the

@@ -327,7 +327,7 @@ async function refresh(options: { quiet?: boolean } = {}): Promise<void> {
   }
 
   renderTracks();
-  updateSummary(results);
+  if (!options.quiet) updateSummary(results);
 
   // If the persisted selection no longer exists, fall back to None so the
   // UI does not claim a track is active when it is not.
@@ -468,11 +468,11 @@ async function handleFile(file: File): Promise<void> {
     { type: "DUALSUB_SET_ACTIVE", primaryTrackId, secondaryTrackId },
   );
 
+  await refresh({ quiet: true });
   setStatus(
     `Loaded ${stored.label} (${cues.length} cues) as the ${uploadTarget} track.`,
     "success",
   );
-  await refresh({ quiet: true });
 }
 
 function triggerUpload(target: UploadTarget): void {

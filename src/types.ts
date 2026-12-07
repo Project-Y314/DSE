@@ -62,8 +62,17 @@ export function hashString(value: string): string {
   return (hash >>> 0).toString(36);
 }
 
-export function makeNetworkTrackId(url: string, cueCount: number): string {
-  return `net-${hashString(`${url}|${cueCount}`)}`;
+/** Stable identifier derived from the cue content itself.
+ *
+ * Using content rather than the URL means the same subtitle file discovered via
+ * fetch, XHR, a <track> element, or a different frame origin collapses into one
+ * entry instead of appearing as duplicates in the popup.
+ */
+export function makeTrackIdFromCues(cues: readonly Cue[]): string {
+  const fingerprint = cues
+    .map((cue) => `${cue.start.toFixed(3)}\u0001${cue.end.toFixed(3)}\u0001${cue.text}`)
+    .join("\u0002");
+  return `net-${hashString(fingerprint)}`;
 }
 
 export function makeLocalTrackId(fileName: string, cueCount: number, rawText: string): string {

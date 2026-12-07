@@ -7,7 +7,7 @@
  */
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -291,8 +291,48 @@ async function inspectTarget(target, results) {
   }
 }
 
+/**
+ * Opens the real popup page in a background tab, keeping the video page as the
+ * active tab so the popup scans it through chrome.scripting.
+ */
+async function openPopup(extensionId, activePageUrl) {
+  const versionResponse = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+  const version = await versionResponse.json();
+  const browser = new Cdp(version.webSocketDebuggerUrl);
+  await browser.open();
+
+  const created = await browser.send("Target.createTarget", {
+    url: `chrome-extension://${extensionId}/popup/popup.html`,
+    background: true,
+  });
+
+  const list = await targets();
+  const videoTab = list.find(
+    (target) => target.type === "page" && target.url.startsWith(activePageUrl),
+  );
+  if (videoTab) {
+    await browser.send("Target.activateTarget", { targetId: videoTab.id });
+  }
+  browser.close();
+
+  let popupTarget = null;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    popupTarget = (await targets()).find((target) => target.id === created.targetId);
+    if (popupTarget?.webSocketDebuggerUrl) break;
+    await delay(200);
+  }
+  if (!popupTarget) throw new Error("popup target did not appear");
+
+  const cdp = new Cdp(popupTarget.webSocketDebuggerUrl);
+  await cdp.open();
+  await cdp.send("Runtime.enable");
+  await cdp.send("Page.enable");
+  return cdp;
+}
+
 let chrome;
 let userDataDir;
+let uploadDir;
 
 try {
   if (!existsSync(CHROME)) throw new Error(`Chrome not found at ${CHROME}`);
@@ -449,6 +489,182 @@ try {
     );
     check("native caption mode is hidden", nativeMode === "hidden", String(nativeMode));
 
+    /* ------------------------------------------------------------------ */
+    /* Real popup UI                                                      */
+    /* ------------------------------------------------------------------ */
+
+    const extensionId = await top.cdp.evaluate(
+      "chrome.runtime.id",
+      top.bridgeContext,
+    );
+    check(
+      "extension id resolved from content script",
+      typeof extensionId === "string" && /^[a-p]{32}$/.test(extensionId),
+      String(extensionId),
+    );
+
+    if (extensionId && en && es) {
+      // Start from a clean selection, then drive everything through the popup.
+      await top.cdp.evaluate(
+        `window.__DUALSUB_BRIDGE__.apply({ type: 'DUALSUB_UPDATE_SETTINGS', settings: { enabled: true, primaryTrackId: null, secondaryTrackId: null } })`,
+        top.bridgeContext,
+      );
+
+      const popup = await openPopup(extensionId, `http://127.0.0.1:${PORT}/`);
+      await delay(2800);
+
+      const popupState = await popup.evaluate(
+        `(function () {
+          return {
+            trackCount: document.getElementById('track-count')?.textContent ?? '',
+            primaryOptions: document.getElementById('primary-select')?.options.length ?? 0,
+            secondaryOptions: document.getElementById('secondary-select')?.options.length ?? 0,
+            status: document.getElementById('status')?.textContent ?? '',
+            enabled: document.getElementById('enabled')?.checked ?? null,
+            fontValue: document.getElementById('font-size-value')?.textContent ?? ''
+          };
+        })()`,
+      );
+      check(
+        "popup lists tracks from the active tab",
+        popupState?.trackCount === String(EXPECTED_TRACKS),
+        JSON.stringify(popupState),
+      );
+      check(
+        "popup fills both dropdowns plus None",
+        popupState?.primaryOptions === EXPECTED_TRACKS + 1 &&
+          popupState?.secondaryOptions === EXPECTED_TRACKS + 1,
+        JSON.stringify(popupState),
+      );
+      check(
+        "popup reports detected tracks",
+        /6 track\(s\) detected/i.test(popupState?.status ?? ""),
+        popupState?.status,
+      );
+      check("popup initialises appearance controls", popupState?.fontValue === "20px", popupState?.fontValue);
+
+      const selection = await popup.evaluate(
+        `(function () {
+          const primary = document.getElementById('primary-select');
+          const secondary = document.getElementById('secondary-select');
+          primary.value = ${JSON.stringify(en.id)};
+          primary.dispatchEvent(new Event('change', { bubbles: true }));
+          secondary.value = ${JSON.stringify(es.id)};
+          secondary.dispatchEvent(new Event('change', { bubbles: true }));
+          return { primary: primary.value, secondary: secondary.value };
+        })()`,
+      );
+      check(
+        "popup selects primary and secondary tracks",
+        selection?.primary === en.id && selection?.secondary === es.id,
+        JSON.stringify(selection),
+      );
+
+      await delay(1200);
+      const popupText = await top.cdp.evaluate(
+        `(function () {
+          const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
+          return {
+            primary: root?.querySelector('.dualsub-slot.primary')?.textContent ?? '',
+            secondary: root?.querySelector('.dualsub-slot.secondary')?.textContent ?? ''
+          };
+        })()`,
+      );
+      check(
+        "popup selection renders both cues on the page",
+        popupText?.primary === "Hello world" && popupText?.secondary === "Hola mundo",
+        JSON.stringify(popupText),
+      );
+
+      const persisted = await popup.evaluate(
+        `chrome.storage.local.get('dualsub.settings')`,
+      );
+      check(
+        "popup persists the selection",
+        persisted?.["dualsub.settings"]?.primaryTrackId === en.id &&
+          persisted?.["dualsub.settings"]?.secondaryTrackId === es.id,
+        JSON.stringify(persisted),
+      );
+
+      uploadDir = mkdtempSync(join(tmpdir(), "dse-upload-"));
+      const uploadPath = join(uploadDir, "nl-upload.srt");
+      writeFileSync(
+        uploadPath,
+        "1\n00:00:00,000 --> 00:00:10,000\nLokaal twee\n",
+        "utf8",
+      );
+      const documentTree = await popup.send("DOM.getDocument");
+      const fileInput = await popup.send("DOM.querySelector", {
+        nodeId: documentTree.root.nodeId,
+        selector: "#file-input",
+      });
+      await popup.send("DOM.setFileInputFiles", {
+        files: [uploadPath],
+        nodeId: fileInput.nodeId,
+      });
+      await popup.evaluate(
+        `document.getElementById('file-input').dispatchEvent(new Event('change', { bubbles: true }))`,
+      );
+      await delay(2200);
+
+      const uploadedSettings = await popup.evaluate(
+        `chrome.storage.local.get(['dualsub.settings', 'dualsub.localTracks'])`,
+      );
+      const localTracks = uploadedSettings?.["dualsub.localTracks"];
+      const isUploaded =
+        Array.isArray(localTracks) &&
+        localTracks.length === 1 &&
+        localTracks[0]?.label === "nl-upload" &&
+        localTracks[0]?.cues?.length === 1;
+      check("popup upload stores a local track", isUploaded, JSON.stringify(uploadedSettings));
+
+      const uploadedId = uploadedSettings?.["dualsub.settings"]?.primaryTrackId;
+      check(
+        "popup upload selects the local track as primary",
+        typeof uploadedId === "string" && uploadedId.startsWith("local-"),
+        String(uploadedId),
+      );
+
+      const uploadStatus = await popup.evaluate(
+        `document.getElementById('status')?.textContent ?? ''`,
+      );
+      check(
+        "popup reports a successful upload",
+        /Loaded nl-upload \(1 cues\) as the primary track/.test(uploadStatus),
+        uploadStatus,
+      );
+
+      const uploadSnapshot = await top.cdp.evaluate(
+        "window.__DUALSUB_BRIDGE__.getSnapshot()",
+        top.bridgeContext,
+      );
+      check(
+        "uploaded track is registered in the page",
+        uploadSnapshot.tracks.some(
+          (track) => track.id === uploadedId && track.source === "local",
+        ),
+        JSON.stringify(uploadSnapshot.tracks.map((track) => track.id)),
+      );
+
+      const uploadText = await top.cdp.evaluate(
+        `document.getElementById('dualsub-overlay-host')?.shadowRoot?.querySelector('.dualsub-slot.primary')?.textContent ?? ''`,
+      );
+      check(
+        "uploaded cue renders from the popup flow",
+        uploadText === "Lokaal twee",
+        JSON.stringify(uploadText),
+      );
+
+      const popupExceptions = popup.events.filter(
+        (event) => event.method === "Runtime.exceptionThrown",
+      );
+      check(
+        "popup has no uncaught exceptions",
+        popupExceptions.length === 0,
+        JSON.stringify(popupExceptions.slice(0, 2)),
+      );
+    }
+
     const localTrack = {
       id: "local-smoke",
       url: "local-smoke.srt",
@@ -528,6 +744,13 @@ try {
       rmSync(userDataDir, { recursive: true, force: true });
     } catch {
       // Chrome may still hold files briefly.
+    }
+  }
+  if (uploadDir) {
+    try {
+      rmSync(uploadDir, { recursive: true, force: true });
+    } catch {
+      // Ignore.
     }
   }
 }

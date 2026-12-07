@@ -14,6 +14,8 @@ import {
   SETTINGS_KEY,
   TRACKS_UPDATED_MESSAGE,
   TRACK_CAPTURED_MESSAGE,
+  hashString,
+  makeTrackIdFromCues,
   sanitiseSettings,
   type CapturedTrackMessage,
   type FrameSnapshot,
@@ -96,9 +98,7 @@ function addTrack(input: {
   source: TrackSource;
 }): Track | null {
   if (!Array.isArray(input.cues) || input.cues.length === 0) return null;
-  const id =
-    input.id ??
-    `net-${hashString(`${input.url}|${input.cues.length}`)}`;
+  const id = input.id ?? makeTrackIdFromCues(input.cues);
   const existing = tracks.get(id);
   if (existing) return existing;
 
@@ -121,15 +121,6 @@ function onTracksMutated(): void {
   notifyTracksUpdated();
   applyNativeVisibility();
   renderOverlay(true);
-}
-
-function hashString(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(36);
 }
 
 function handleCaptured(message: CapturedTrackMessage): void {
