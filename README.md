@@ -191,4 +191,4 @@ variable. `.chrome-test/` is git-ignored.
 
 ## Repository
 
-Source: <https://github.com/ProjectY314/DSE>
+Source: <https://github.com/Project-Y314/DSE>
