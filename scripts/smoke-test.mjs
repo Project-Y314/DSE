@@ -496,6 +496,25 @@ try {
     );
     check("native caption mode is hidden", nativeMode === "hidden", String(nativeMode));
 
+    await top.cdp.evaluate(
+      `window.__DUALSUB_BRIDGE__.apply({ type: 'DUALSUB_UPDATE_SETTINGS', settings: { hideNative: false } })`,
+      top.bridgeContext,
+    );
+    await delay(300);
+    const restoredMode = await top.cdp.evaluate(
+      `document.getElementById('video')?.textTracks?.[0]?.mode ?? 'no-tracks'`,
+    );
+    check(
+      "native caption mode restored when hiding is off",
+      restoredMode === "disabled",
+      String(restoredMode),
+    );
+    await top.cdp.evaluate(
+      `window.__DUALSUB_BRIDGE__.apply({ type: 'DUALSUB_UPDATE_SETTINGS', settings: { hideNative: true } })`,
+      top.bridgeContext,
+    );
+    await delay(200);
+
     /* ------------------------------------------------------------------ */
     /* Real popup UI                                                      */
     /* ------------------------------------------------------------------ */
