@@ -1,0 +1,533 @@
+/**
+ * End-to-end smoke test in real Chrome (headless=new):
+ *  - loads the unpacked extension
+ *  - serves a page with a positioned <video> and an SRT-like VTT pair
+ *  - verifies network capture, parsing, shadow-DOM overlay rendering
+ *  - verifies injection into a cross-origin (127.0.0.1 -> localhost) iframe
+ */
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const ROOT = process.cwd();
+const DIST = join(ROOT, "dist");
+
+function findChrome() {
+  if (process.env.DSE_CHROME) return process.env.DSE_CHROME;
+  // Chrome for Testing installed with `npx @puppeteer/browsers install`.
+  const cache = join(ROOT, ".chrome-test", "chrome");
+  if (existsSync(cache)) {
+    for (const version of readdirSync(cache)) {
+      for (const candidate of [
+        join(cache, version, "chrome-win64", "chrome.exe"),
+        join(cache, version, "chrome-linux64", "chrome"),
+        join(cache, version, "chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+      ]) {
+        if (existsSync(candidate)) return candidate;
+      }
+    }
+  }
+  const installed = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+  ];
+  for (const candidate of installed) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "chrome";
+}
+
+const CHROME = findChrome();
+const PORT = 8123;
+const DEBUG_PORT = 9333;
+
+const VTT_EN = `WEBVTT
+
+00:00:00.000 --> 00:00:10.000
+Hello world
+
+00:00:10.000 --> 00:00:20.000
+Second English cue`;
+
+const VTT_ES = `WEBVTT
+
+00:00:00.000 --> 00:00:10.000
+Hola mundo
+
+00:00:10.000 --> 00:00:20.000
+Segunda frase`;
+
+const SRT_IT = `1
+00:00:00,000 --> 00:00:10,000
+Ciao mondo
+
+2
+00:00:10,000 --> 00:00:20,000
+Seconda frase`;
+
+const TTML_FR = `<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body><div>
+    <p begin="00:00:00.000" end="00:00:10.000">Bonjour <span>monde</span></p>
+    <p begin="00:00:10.000" end="00:00:20.000">Deuxième phrase</p>
+  </div></body>
+</tt>`;
+
+const YT_DE = JSON.stringify({
+  events: [
+    { tStartMs: 0, dDurationMs: 10000, segs: [{ utf8: "Hallo" }, { utf8: " Welt" }] },
+    { tStartMs: 10000, dDurationMs: 10000, segs: [{ utf8: "Zweiter Satz" }] },
+  ],
+});
+
+const EXPECTED_TRACKS = 6;
+
+function playerHtml(id, extra = "") {
+  return `<!doctype html>
+<html><head><meta charset="utf-8"><title>DSE smoke ${id}</title>
+<style>
+  html,body { margin:0; background:#111; }
+  #player { position: relative; width: 640px; height: 360px; background: #000; margin: 16px; overflow: hidden; }
+  video { width: 640px; height: 360px; display: block; background: #000; }
+</style></head>
+<body>
+  <div id="player">
+    <video id="video" muted playsinline>
+      <track kind="subtitles" src="/subs/pt.vtt" srclang="pt" label="Portuguese" />
+    </video>
+  </div>
+  ${extra}
+  <script>
+    (function () {
+      const video = document.getElementById('video');
+      Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 2.0; } });
+      fetch('/subs/en.vtt');
+      fetch('/subs/es.vtt');
+      fetch('/subs/fr.ttml');
+      fetch('/api/timedtext?lang=de&fmt=json3');
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', '/subs/it.srt');
+      xhr.send();
+    })();
+  </script>
+</body></html>`;
+}
+
+const server = http.createServer((req, res) => {
+  const url = req.url ?? "/";
+  if (url === "/subs/en.vtt") {
+    res.writeHead(200, { "content-type": "text/vtt; charset=utf-8" });
+    res.end(VTT_EN);
+    return;
+  }
+  if (url === "/subs/es.vtt") {
+    res.writeHead(200, { "content-type": "text/vtt; charset=utf-8", "content-language": "es" });
+    res.end(VTT_ES);
+    return;
+  }
+  if (url === "/subs/pt.vtt") {
+    res.writeHead(200, { "content-type": "text/vtt; charset=utf-8" });
+    res.end(`WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nOlá mundo`);
+    return;
+  }
+  if (url === "/subs/it.srt") {
+    res.writeHead(200, { "content-type": "application/x-subrip; charset=utf-8" });
+    res.end(SRT_IT);
+    return;
+  }
+  if (url === "/subs/fr.ttml") {
+    res.writeHead(200, { "content-type": "application/ttml+xml; charset=utf-8" });
+    res.end(TTML_FR);
+    return;
+  }
+  if (url.startsWith("/api/timedtext")) {
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+    res.end(YT_DE);
+    return;
+  }
+  if (url === "/frame.html") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(playerHtml("iframe"));
+    return;
+  }
+  if (url === "/") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(
+      playerHtml(
+        "top",
+        `<iframe src="http://localhost:${PORT}/frame.html" style="width:650px;height:400px;border:0"></iframe>`,
+      ),
+    );
+    return;
+  }
+  res.writeHead(404);
+  res.end("not found");
+});
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class Cdp {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.contexts = new Map();
+    this.events = [];
+    this.ws.addEventListener("message", (event) => {
+      const message = JSON.parse(event.data);
+      if (message.id) {
+        const entry = this.pending.get(message.id);
+        if (entry) {
+          this.pending.delete(message.id);
+          if (message.error) entry.reject(new Error(JSON.stringify(message.error)));
+          else entry.resolve(message.result);
+        }
+        return;
+      }
+      this.events.push(message);
+      if (message.method === "Runtime.executionContextCreated") {
+        this.contexts.set(message.params.context.id, message.params.context);
+      } else if (message.method === "Runtime.executionContextDestroyed") {
+        this.contexts.delete(message.params.executionContextId);
+      }
+    });
+  }
+
+  open() {
+    return new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", () => resolve());
+      this.ws.addEventListener("error", () => reject(new Error("CDP websocket error")));
+    });
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression, contextId) {
+    const result = await this.send("Runtime.evaluate", {
+      expression,
+      contextId,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description ??
+          result.exceptionDetails.text ??
+          "evaluation failed",
+      );
+    }
+    return result.result?.value;
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function targets() {
+  try {
+    const response = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`);
+    return await response.json();
+  } catch {
+    return [];
+  }
+}
+
+async function findBridgeContexts(cdp) {
+  const found = [];
+  for (const context of cdp.contexts.values()) {
+    try {
+      const hasBridge = await cdp.evaluate(
+        "typeof window.__DUALSUB_BRIDGE__ === 'object' && window.__DUALSUB_BRIDGE__ !== null",
+        context.id,
+      );
+      if (hasBridge) found.push(context.id);
+    } catch {
+      // Navigation or restricted context.
+    }
+  }
+  return found;
+}
+
+async function inspectTarget(target, results) {
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  try {
+    await cdp.open();
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    await delay(1500);
+
+    const bridgeContexts = await findBridgeContexts(cdp);
+    for (const bridgeContext of bridgeContexts) {
+      let snapshot = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        snapshot = await cdp.evaluate(
+          "window.__DUALSUB_BRIDGE__.getSnapshot()",
+          bridgeContext,
+        );
+        if (snapshot?.tracks?.length >= EXPECTED_TRACKS) break;
+        await delay(400);
+      }
+      results.push({ target, cdp, bridgeContext, snapshot });
+    }
+  } catch (error) {
+    results.push({ target, error: String(error) });
+  }
+}
+
+let chrome;
+let userDataDir;
+
+try {
+  if (!existsSync(CHROME)) throw new Error(`Chrome not found at ${CHROME}`);
+  if (!existsSync(join(DIST, "manifest.json"))) throw new Error("dist/manifest.json missing — run npm run build");
+
+  await new Promise((resolve) => server.listen(PORT, "0.0.0.0", resolve));
+
+  userDataDir = mkdtempSync(join(tmpdir(), "dse-chrome-"));
+  chrome = spawn(
+    CHROME,
+    [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--enable-logging=stderr",
+      `--disable-extensions-except=${DIST}`,
+      `--load-extension=${DIST}`,
+      `--remote-debugging-port=${DEBUG_PORT}`,
+      `--user-data-dir=${userDataDir}`,
+      "--window-size=1200,900",
+      `http://127.0.0.1:${PORT}/`,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  let chromeLog = "";
+  chrome.stdout.on("data", (chunk) => {
+    chromeLog += chunk.toString();
+  });
+  chrome.stderr.on("data", (chunk) => {
+    chromeLog += chunk.toString();
+  });
+
+  let pageTargets = [];
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const list = await targets();
+    pageTargets = list.filter(
+      (target) =>
+        target.type === "page" || target.type === "iframe" || target.type === "other",
+    );
+    if (pageTargets.some((target) => target.url.includes(`127.0.0.1:${PORT}`))) break;
+    await delay(300);
+  }
+
+  // OOPIF targets can appear a moment after the parent document loads.
+  await delay(2500);
+  const laterTargets = await targets();
+  console.log("All targets:");
+  for (const target of laterTargets) {
+    console.log(`  · ${target.type} ${target.url}`);
+  }
+  const targetMap = new Map();
+  for (const target of [...pageTargets, ...laterTargets]) {
+    if (target.webSocketDebuggerUrl) targetMap.set(target.webSocketDebuggerUrl, target);
+  }
+  pageTargets = [...targetMap.values()];
+
+  const relevant = pageTargets.filter((target) =>
+    target.url.includes(`:${PORT}/`),
+  );
+  console.log(`Chrome targets matching test server: ${relevant.length}`);
+
+  const results = [];
+  for (const target of relevant) {
+    // eslint-disable-next-line no-await-in-loop
+    await inspectTarget(target, results);
+  }
+
+  let passed = 0;
+  let failed = 0;
+  const check = (label, condition, detail = "") => {
+    if (condition) {
+      passed++;
+      console.log(`  ✓ ${label}`);
+    } else {
+      failed++;
+      console.error(`  ✗ ${label}${detail ? ` — ${detail}` : ""}`);
+    }
+  };
+
+  console.log("\nFrame inspection");
+  const snapshots = results.filter((entry) => entry.snapshot);
+  for (const entry of snapshots) {
+    console.log(
+      `  · frame ${entry.snapshot.frameUrl} — ${entry.snapshot.tracks.length} track(s), video=${entry.snapshot.videoFound}`,
+    );
+  }
+  check("at least one frame exposes the content bridge", snapshots.length > 0, JSON.stringify(results.map((r) => r.error ?? r.target.url)));
+
+  const top = snapshots.find((entry) => entry.snapshot.frameUrl.includes("127.0.0.1"));
+  check("top frame snapshot captured tracks", (top?.snapshot.tracks.length ?? 0) >= EXPECTED_TRACKS, JSON.stringify(top?.snapshot ?? null));
+
+  const iframe = snapshots.find((entry) => entry.snapshot.frameUrl.includes("localhost"));
+  check("cross-origin iframe exposes the bridge", Boolean(iframe), "no localhost iframe bridge found");
+  check("cross-origin iframe captured tracks", (iframe?.snapshot.tracks.length ?? 0) >= EXPECTED_TRACKS, JSON.stringify(iframe?.snapshot ?? null));
+
+  if (top) {
+    const tracks = top.snapshot.tracks;
+    const languages = new Set(tracks.map((track) => track.lang));
+    check("WebVTT tracks captured", languages.has("en") && languages.has("es"), JSON.stringify([...languages]));
+    check("TTML track parsed", languages.has("fr"), JSON.stringify([...languages]));
+    check("YouTube timedtext JSON parsed", languages.has("de"), JSON.stringify([...languages]));
+    check("XHR SRT captured", languages.has("it"), JSON.stringify([...languages]));
+    check("HTML <track> element captured", languages.has("pt"), JSON.stringify([...languages]));
+    check(
+      "track label preserved",
+      tracks.some((track) => track.label.toLowerCase().includes("portuguese")),
+      JSON.stringify(tracks.map((track) => track.label)),
+    );
+  }
+
+  if (top) {
+    const host = await top.cdp.evaluate(
+      `(function () {
+        const host = document.getElementById('dualsub-overlay-host');
+        return host ? { parentId: host.parentElement?.id ?? '', hasShadow: !!host.shadowRoot } : null;
+      })()`,
+    );
+    check("overlay host exists in main DOM", Boolean(host), JSON.stringify(host));
+    check("overlay host sits in positioned #player container", host?.parentId === "player", JSON.stringify(host));
+
+    const en = top.snapshot.tracks.find((track) => track.lang === "en");
+    const es = top.snapshot.tracks.find((track) => track.lang === "es");
+    check("language guessed EN", Boolean(en), JSON.stringify(top.snapshot.tracks));
+    check("language guessed ES", Boolean(es), JSON.stringify(top.snapshot.tracks));
+
+    if (en && es) {
+      await top.cdp.evaluate(
+        `window.__DUALSUB_BRIDGE__.apply({ type: 'DUALSUB_SET_ACTIVE', primaryTrackId: ${JSON.stringify(en.id)}, secondaryTrackId: ${JSON.stringify(es.id)} })`,
+        top.bridgeContext,
+      );
+      await delay(800);
+      const text = await top.cdp.evaluate(
+        `(function () {
+          const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
+          return {
+            primary: root?.querySelector('.dualsub-slot.primary')?.textContent ?? '',
+            secondary: root?.querySelector('.dualsub-slot.secondary')?.textContent ?? ''
+          };
+        })()`,
+      );
+      check("primary overlay renders EN cue", text?.primary === "Hello world", JSON.stringify(text));
+      check("secondary overlay renders ES cue", text?.secondary === "Hola mundo", JSON.stringify(text));
+    }
+
+    const nativeMode = await top.cdp.evaluate(
+      `(function () {
+        const video = document.getElementById('video');
+        return video && video.textTracks && video.textTracks.length
+          ? video.textTracks[0].mode
+          : 'no-tracks';
+      })()`,
+    );
+    check("native caption mode is hidden", nativeMode === "hidden", String(nativeMode));
+
+    const localTrack = {
+      id: "local-smoke",
+      url: "local-smoke.srt",
+      label: "Local smoke",
+      lang: "nl",
+      cueCount: 1,
+      source: "local",
+      cues: [{ start: 0, end: 10, text: "Lokaal" }],
+    };
+    await top.cdp.evaluate(
+      `window.__DUALSUB_BRIDGE__.apply(${JSON.stringify({ type: "DUALSUB_ADD_LOCAL_TRACK", track: localTrack })})`,
+      top.bridgeContext,
+    );
+    await top.cdp.evaluate(
+      `window.__DUALSUB_BRIDGE__.apply(${JSON.stringify({ type: "DUALSUB_SET_ACTIVE", primaryTrackId: "local-smoke", secondaryTrackId: null })})`,
+      top.bridgeContext,
+    );
+    await delay(500);
+    const afterLocal = await top.cdp.evaluate(
+      "window.__DUALSUB_BRIDGE__.getSnapshot()",
+      top.bridgeContext,
+    );
+    check(
+      "local uploaded track added",
+      afterLocal.tracks.some((track) => track.id === "local-smoke" && track.source === "local"),
+      JSON.stringify(afterLocal.tracks.map((track) => track.id)),
+    );
+    const localText = await top.cdp.evaluate(
+      `document.getElementById('dualsub-overlay-host')?.shadowRoot?.querySelector('.dualsub-slot.primary')?.textContent ?? ''`,
+    );
+    check("local track cue renders", localText === "Lokaal", JSON.stringify(localText));
+
+    await top.cdp.evaluate(
+      `window.__DUALSUB_BRIDGE__.apply({ type: 'DUALSUB_UPDATE_SETTINGS', settings: { enabled: false } })`,
+      top.bridgeContext,
+    );
+    await delay(200);
+    const overlayDisplay = await top.cdp.evaluate(
+      `document.getElementById('dualsub-overlay-host')?.style.display ?? ''`,
+    );
+    check("overlay can be disabled", overlayDisplay === "none", JSON.stringify(overlayDisplay));
+  }
+
+  if (iframe) {
+    const iframeHost = await iframe.cdp.evaluate(
+      "!!document.getElementById('dualsub-overlay-host')",
+      iframe.bridgeContext,
+    );
+    check("overlay host exists inside cross-origin iframe", iframeHost === true, String(iframeHost));
+  }
+
+  const manifestErrors = chromeLog
+    .split(/\r?\n/)
+    .filter((line) => /manifest|extension.*(error|failed)|failed to load extension/i.test(line));
+  if (manifestErrors.length > 0) {
+    console.log("\nChrome log warnings:");
+    for (const line of manifestErrors.slice(0, 10)) console.log(`  ${line}`);
+  }
+
+  console.log(`\nSmoke result: ${passed} passed, ${failed} failed.`);
+  for (const entry of results) entry.cdp?.close();
+  process.exitCode = failed === 0 ? 0 : 1;
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
+} finally {
+  if (chrome) {
+    try {
+      chrome.kill();
+    } catch {
+      // ignore
+    }
+  }
+  server.close();
+  if (userDataDir) {
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // Chrome may still hold files briefly.
+    }
+  }
+}

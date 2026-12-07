@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Build output (load dist/ in Chrome, but do not commit it)
+dist/
+
+# Local Chrome for Testing download used by scripts/smoke-test.mjs
+.chrome-test/
+
+# Logs and OS noise
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dual Subtitles</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">DS</span>
+          <div>
+            <h1>Dual Subtitles</h1>
+            <p class="tagline">Two languages. One screen.</p>
+          </div>
+        </div>
+        <button id="refresh" class="icon-button" type="button" title="Refresh detected tracks" aria-label="Refresh detected tracks">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </header>
+
+      <p id="status" class="status" role="status">Scanning page…</p>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Tracks</h2>
+          <span id="track-count" class="badge">0</span>
+        </div>
+        <label class="field">
+          <span class="field-label">Primary <em>(top)</em></span>
+          <select id="primary-select">
+            <option value="">None</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Secondary <em>(bottom)</em></span>
+          <select id="secondary-select">
+            <option value="">None</option>
+          </select>
+        </label>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Behaviour</h2>
+        </div>
+        <label class="switch-row">
+          <span>Show overlay</span>
+          <input id="enabled" class="switch" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <span>Hide native captions</span>
+          <input id="hide-native" class="switch" type="checkbox" />
+        </label>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Timing</h2>
+        </div>
+        <div class="offset-row">
+          <span>Primary offset</span>
+          <div class="stepper">
+            <button id="primary-offset-down" class="stepper-button" type="button" aria-label="Primary offset minus 0.1 seconds">−</button>
+            <output id="primary-offset-value">0.0s</output>
+            <button id="primary-offset-up" class="stepper-button" type="button" aria-label="Primary offset plus 0.1 seconds">+</button>
+          </div>
+        </div>
+        <div class="offset-row">
+          <span>Secondary offset</span>
+          <div class="stepper">
+            <button id="secondary-offset-down" class="stepper-button" type="button" aria-label="Secondary offset minus 0.1 seconds">−</button>
+            <output id="secondary-offset-value">0.0s</output>
+            <button id="secondary-offset-up" class="stepper-button" type="button" aria-label="Secondary offset plus 0.1 seconds">+</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Appearance</h2>
+        </div>
+        <label class="field range-field">
+          <span class="field-label">Font size <output id="font-size-value">20px</output></span>
+          <input id="font-size" type="range" min="12" max="48" step="1" />
+        </label>
+        <div class="field color-field">
+          <span class="field-label">Text color</span>
+          <input id="text-color" type="color" value="#ffffff" aria-label="Subtitle text colour" />
+        </div>
+        <label class="field range-field">
+          <span class="field-label">Background <output id="bg-opacity-value">55%</output></span>
+          <input id="bg-opacity" type="range" min="0" max="1" step="0.05" />
+        </label>
+        <label class="field range-field">
+          <span class="field-label">Bottom offset <output id="bottom-offset-value">48px</output></span>
+          <input id="bottom-offset" type="range" min="0" max="320" step="2" />
+        </label>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Local subtitle</h2>
+        </div>
+        <p class="hint">If the site only offers one language, load an .srt, .vtt, .ttml or .dfxp file as the other track.</p>
+        <div class="upload-row">
+          <button id="upload-primary" class="secondary-button" type="button">Upload → Primary</button>
+          <button id="upload-secondary" class="secondary-button" type="button">Upload → Secondary</button>
+        </div>
+        <input id="file-input" type="file" accept=".srt,.vtt,.ttml,.dfxp,.xml" hidden />
+      </section>
+
+      <footer class="footer">
+        Captured tracks are kept per frame. Settings sync to every frame automatically.
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
