@@ -695,6 +695,7 @@ function boot(): void {
   (window as unknown as Record<string, unknown>)[BUILT] = true;
 
   window.addEventListener("message", (event: MessageEvent) => {
+    if (event.source !== window) return;
     const data = event.data as Partial<CapturedTrackMessage> | null;
     if (!data || data.type !== TRACK_CAPTURED_MESSAGE) return;
     if (typeof data.rawText !== "string" || typeof data.url !== "string") return;
@@ -705,7 +706,7 @@ function boot(): void {
       rawText: data.rawText,
       langGuess: data.langGuess ?? "",
       label: data.label,
-      source: data.source,
+      source: data.source === "track" ? "track" : "network",
     });
   });
 

@@ -198,6 +198,7 @@ function publish(
 
 // The isolated-world content script asks for a replay once it is ready.
 window.addEventListener("message", (event: MessageEvent) => {
+  if (event.source !== window) return;
   const data = event.data as { type?: string } | null;
   if (!data || data.type !== CONTENT_READY_MESSAGE) return;
   for (const message of buffer) {
