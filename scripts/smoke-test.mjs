@@ -103,8 +103,15 @@ function playerHtml(id, extra = "") {
   ${extra}
   <script>
     (function () {
-      const video = document.getElementById('video');
-      Object.defineProperty(video, 'currentTime', { configurable: true, get() { return 2.0; } });
+      window.__replaceVideo = function () {
+        const old = document.getElementById('video');
+        const next = document.createElement('video');
+        next.id = 'video';
+        next.muted = true;
+        next.setAttribute('playsinline', '');
+        old.replaceWith(next);
+        return true;
+      };
       fetch('/subs/en.vtt');
       fetch('/subs/es.vtt');
       fetch('/subs/fr.ttml');
@@ -586,6 +593,76 @@ try {
         JSON.stringify(persisted),
       );
 
+      // The content script lives in an isolated world, so the currentTime mock
+      // must be installed on that world's wrapper (page expandos are invisible
+      // to it).
+      const setTime = async (value) =>
+        top.cdp.evaluate(
+          `(function () {
+            window.__dseTime = ${value};
+            const video = document.querySelector('video');
+            if (!window.__dseTimeMocked) {
+              window.__dseTimeMocked = true;
+              Object.defineProperty(video, 'currentTime', {
+                configurable: true,
+                get() { return window.__dseTime; }
+              });
+            }
+            return video.currentTime;
+          })()`,
+          top.bridgeContext,
+        );
+      check("video clock mock installed", (await setTime(12)) === 12);
+      await delay(500);
+      const secondCue = await top.cdp.evaluate(
+        `(function () {
+          const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
+          return {
+            primary: root?.querySelector('.dualsub-slot.primary')?.textContent ?? '',
+            secondary: root?.querySelector('.dualsub-slot.secondary')?.textContent ?? ''
+          };
+        })()`,
+      );
+      check(
+        "overlay follows video.currentTime",
+        secondCue?.primary === "Second English cue" &&
+          secondCue?.secondary === "Segunda frase",
+        JSON.stringify(secondCue),
+      );
+
+      // 10.05s is still in cue 2; shifting the primary back by 0.1s must
+      // select cue 1 while the secondary stays on cue 2.
+      await setTime(10.05);
+      await delay(300);
+      const stepped = await popup.evaluate(
+        `(function () {
+          document.getElementById('primary-offset-down').click();
+          return document.getElementById('primary-offset-value')?.textContent ?? '';
+        })()`,
+      );
+      check("popup offset steps by 0.1s", stepped === "-0.1s", stepped);
+      await delay(1200);
+      const shifted = await top.cdp.evaluate(
+        `(function () {
+          const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
+          return {
+            primary: root?.querySelector('.dualsub-slot.primary')?.textContent ?? '',
+            secondary: root?.querySelector('.dualsub-slot.secondary')?.textContent ?? ''
+          };
+        })()`,
+      );
+      check(
+        "per-track offset shifts primary only",
+        shifted?.primary === "Hello world" && shifted?.secondary === "Segunda frase",
+        JSON.stringify(shifted),
+      );
+
+      await popup.evaluate(
+        `document.getElementById('primary-offset-up').click()`,
+      );
+      await setTime(2);
+      await delay(800);
+
       uploadDir = mkdtempSync(join(tmpdir(), "dse-upload-"));
       const uploadPath = join(uploadDir, "nl-upload.srt");
       writeFileSync(
@@ -662,6 +739,38 @@ try {
         "popup has no uncaught exceptions",
         popupExceptions.length === 0,
         JSON.stringify(popupExceptions.slice(0, 2)),
+      );
+
+      // Players often recreate their <video>; the overlay must follow it.
+      const replaced = await top.cdp.evaluate("window.__replaceVideo()");
+      check("test page replaced its video element", replaced === true, String(replaced));
+      await delay(1200);
+      const afterReplace = await top.cdp.evaluate(
+        `(function () {
+          const video = document.querySelector('video');
+          const host = document.getElementById('dualsub-overlay-host');
+          return {
+            videoId: video?.id ?? '',
+            parentId: host?.parentElement?.id ?? '',
+            primary: host?.shadowRoot?.querySelector('.dualsub-slot.primary')?.textContent ?? ''
+          };
+        })()`,
+      );
+      check(
+        "overlay re-attaches after video replacement",
+        afterReplace?.videoId === "video" &&
+          afterReplace?.parentId === "player" &&
+          afterReplace?.primary === "Lokaal twee",
+        JSON.stringify(afterReplace),
+      );
+      const replacedSnapshot = await top.cdp.evaluate(
+        "window.__DUALSUB_BRIDGE__.getSnapshot()",
+        top.bridgeContext,
+      );
+      check(
+        "snapshot tracks the replacement video",
+        replacedSnapshot?.videoFound === true,
+        JSON.stringify(replacedSnapshot),
       );
     }
 
