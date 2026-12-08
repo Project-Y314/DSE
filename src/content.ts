@@ -50,6 +50,7 @@ const MAX_CAPTURE_CHARS = 6 * 1024 * 1024;
 const MAX_TRACKS = 300;
 
 const tracks = new Map<string, Track>();
+const fetchedTrackUrls = new Set<string>();
 let settings: Settings = { ...DEFAULT_SETTINGS };
 let videoEl: HTMLVideoElement | null = null;
 let host: HTMLDivElement | null = null;
@@ -147,6 +148,27 @@ function handleCaptured(message: CapturedTrackMessage): void {
     cues,
     source: message.source ?? "network",
   });
+}
+
+async function fetchTrack(url: string, element: HTMLTrackElement): Promise<void> {
+  if (fetchedTrackUrls.has(url)) return;
+  fetchedTrackUrls.add(url);
+  try {
+    const response = await fetch(url);
+    const text = await response.text();
+    const contentType = response.headers.get("content-type") ?? "";
+    handleCaptured({
+      type: TRACK_CAPTURED_MESSAGE,
+      url,
+      contentType,
+      rawText: text,
+      langGuess: "",
+      label: element.label || labelFromUrl(url),
+      source: "track",
+    });
+  } catch {
+    // Ignore network errors.
+  }
 }
 
 function addStoredTrack(stored: StoredTrack): void {
@@ -807,6 +829,17 @@ function installDomWatchers(): void {
     for (const mutation of mutations) {
       if (mutation.type !== "childList") continue;
       for (const node of mutation.addedNodes) {
+        if (node instanceof HTMLTrackElement && node.src && !fetchedTrackUrls.has(node.src)) {
+          void fetchTrack(node.src, node);
+        } else if (node instanceof Element) {
+          const trackEls = node.querySelectorAll("track[src]");
+          for (const t of trackEls) {
+            const src = (t as HTMLTrackElement).src;
+            if (src && !fetchedTrackUrls.has(src)) {
+              void fetchTrack(src, t as HTMLTrackElement);
+            }
+          }
+        }
         if (node instanceof HTMLVideoElement) {
           queueVideoScan();
           return;
