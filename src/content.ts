@@ -4,9 +4,12 @@
  * - Receives captured subtitle payloads from inject.ts via window.postMessage.
  * - Owns the active tracks, persisted settings and native-caption visibility.
  * - Renders a Shadow-DOM overlay inside the video's positioned container.
+ * - Pauses playback when the pointer hovers a line, so the viewer can study
+ *   the words, copy the lines, and resume deliberately.
  * - Exposes a small bridge so the popup can query every frame via
  *   chrome.scripting.executeScript.
  */
+import { ext } from "./ext";
 import {
   CONTENT_READY_MESSAGE,
   DEFAULT_SETTINGS,
@@ -43,6 +46,8 @@ declare global {
 }
 
 const BUILT = "__DUALSUB_CONTENT_BOOTED__";
+const MAX_CAPTURE_CHARS = 6 * 1024 * 1024;
+const MAX_TRACKS = 300;
 
 const tracks = new Map<string, Track>();
 let settings: Settings = { ...DEFAULT_SETTINGS };
@@ -51,14 +56,19 @@ let host: HTMLDivElement | null = null;
 let shadow: ShadowRoot | null = null;
 let primarySlot: HTMLDivElement | null = null;
 let secondarySlot: HTMLDivElement | null = null;
+let studyBar: HTMLDivElement | null = null;
+let studyText: HTMLSpanElement | null = null;
+let copyButton: HTMLButtonElement | null = null;
 let rafHandle = 0;
 let lastTime = Number.NaN;
 let lastPrimary = "\u0000";
 let lastSecondary = "\u0000";
 let renderVersion = -1;
 let version = 0;
-let switchingFullscreen = false;
 let scanQueued = false;
+let hostUsesPopover = false;
+let studyPaused = false;
+let copyResetTimer = 0;
 const nativeModes = new WeakMap<TextTrack, TextTrackMode>();
 
 /* -------------------------------------------------------------------------- */
@@ -81,8 +91,8 @@ function bumpVersion(): void {
 
 function notifyTracksUpdated(): void {
   try {
-    chrome.runtime.sendMessage({ type: TRACKS_UPDATED_MESSAGE }, () => {
-      void chrome.runtime.lastError;
+    void ext.runtime.sendMessage({ type: TRACKS_UPDATED_MESSAGE }).catch(() => {
+      // Popup closed or extension reloading.
     });
   } catch {
     // Popup closed or extension reloading.
@@ -101,6 +111,7 @@ function addTrack(input: {
   const id = input.id ?? makeTrackIdFromCues(input.cues);
   const existing = tracks.get(id);
   if (existing) return existing;
+  if (tracks.size >= MAX_TRACKS) return null;
 
   const track: Track = {
     id,
@@ -125,6 +136,7 @@ function onTracksMutated(): void {
 
 function handleCaptured(message: CapturedTrackMessage): void {
   if (typeof message.rawText !== "string" || !message.rawText.trim()) return;
+  if (message.rawText.length > MAX_CAPTURE_CHARS) return;
   if (typeof message.url !== "string" || message.url.length === 0) return;
   const cues = parseSubtitles(message.rawText, message.contentType ?? "", message.url);
   if (cues.length === 0) return;
@@ -185,7 +197,9 @@ function syncLocalTracks(list: unknown): void {
 
 function persistSettings(): void {
   try {
-    void chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+    void ext.storage.local.set({ [SETTINGS_KEY]: settings }).catch(() => {
+      // Storage can be unavailable during extension shutdown.
+    });
   } catch {
     // Storage can be unavailable during extension shutdown.
   }
@@ -239,18 +253,122 @@ function applyOverlayStyle(): void {
     "--dualsub-secondary-size",
     `${Math.max(12, Math.round(settings.fontSizePx * 0.82))}px`,
   );
+  updateStudyControls();
 }
 
-function findOverlayContainer(video: HTMLVideoElement): HTMLElement {
-  const fullscreen = document.fullscreenElement;
-  if (
-    fullscreen instanceof HTMLElement &&
-    fullscreen !== video &&
-    fullscreen.contains(video)
-  ) {
-    return fullscreen;
-  }
+function updateStudyControls(): void {
+  const active = studyPaused && settings.enabled;
+  studyBar?.classList.toggle("visible", active);
+  if (studyText) studyText.textContent = "Paused for study";
+  host?.toggleAttribute("data-study-paused", active);
+}
 
+function pauseForStudy(): void {
+  if (
+    !settings.enabled ||
+    !settings.pauseOnHover ||
+    !videoEl ||
+    videoEl.paused ||
+    videoEl.ended
+  ) {
+    return;
+  }
+  try {
+    videoEl.pause();
+  } catch {
+    return;
+  }
+  if (videoEl.paused) {
+    studyPaused = true;
+    updateStudyControls();
+  }
+}
+
+function resumeFromStudy(): void {
+  const video = videoEl;
+  studyPaused = false;
+  updateStudyControls();
+  if (!video) return;
+  void video.play().catch(() => {
+    // Browser autoplay policy or the site refused playback. The native
+    // controls remain available so the viewer can resume manually.
+  });
+}
+
+function clearStudyPause(): void {
+  if (!studyPaused) return;
+  studyPaused = false;
+  updateStudyControls();
+}
+
+function visibleSubtitleText(): string {
+  return [primarySlot?.textContent ?? "", secondarySlot?.textContent ?? ""]
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+function legacyCopy(text: string): boolean {
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.cssText =
+      "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;font-size:16px;";
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+function flashCopyLabel(label: string): void {
+  if (!copyButton) return;
+  window.clearTimeout(copyResetTimer);
+  copyButton.textContent = label;
+  copyButton.dataset.copied = "true";
+  copyResetTimer = window.setTimeout(() => {
+    if (!copyButton) return;
+    copyButton.textContent = "Copy";
+    delete copyButton.dataset.copied;
+  }, 1200);
+}
+
+async function copyStudyLines(): Promise<void> {
+  const text = visibleSubtitleText();
+  if (!text) {
+    flashCopyLabel("No lines");
+    return;
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      flashCopyLabel("Copied");
+      return;
+    }
+  } catch {
+    // Fall back to a selection-based copy below.
+  }
+  flashCopyLabel(legacyCopy(text) ? "Copied" : "Copy failed");
+}
+
+interface OverlayPlacement {
+  container: HTMLElement;
+  topLayer: boolean;
+  fixed: boolean;
+}
+
+function supportsPopover(): boolean {
+  const prototype = HTMLElement.prototype as HTMLElement & {
+    showPopover?: () => void;
+  };
+  return typeof prototype.showPopover === "function";
+}
+
+function findPositionedAncestor(video: HTMLVideoElement): HTMLElement {
   let element: HTMLElement | null = video.parentElement;
   while (element && element !== document.body && element !== document.documentElement) {
     if (window.getComputedStyle(element).position !== "static") return element;
@@ -264,25 +382,58 @@ function findOverlayContainer(video: HTMLVideoElement): HTMLElement {
   return fallback;
 }
 
-function createOverlay(container: HTMLElement): void {
+function findOverlayPlacement(video: HTMLVideoElement): OverlayPlacement {
+  const fullscreen = document.fullscreenElement;
+
+  if (fullscreen instanceof HTMLElement) {
+    if (fullscreen === video) {
+      // The browser does not render fallback children of a fullscreen video.
+      // A top-layer popover keeps the overlay visible without stealing the
+      // site's fullscreen session or requesting fullscreen a second time.
+      return {
+        container: document.body || document.documentElement,
+        topLayer: supportsPopover(),
+        fixed: true,
+      };
+    }
+    if (fullscreen.contains(video)) {
+      return { container: fullscreen, topLayer: false, fixed: true };
+    }
+  }
+
+  return { container: findPositionedAncestor(video), topLayer: false, fixed: false };
+}
+
+function createOverlay(placement: OverlayPlacement): void {
   destroyOverlay();
 
   const element = document.createElement("div");
   element.id = "dualsub-overlay-host";
   element.setAttribute("part", "dualsub-overlay");
   element.style.cssText = [
-    "position:absolute",
+    "inset:auto",
+    `position:${placement.fixed ? "fixed" : "absolute"}`,
     "left:50%",
     "transform:translateX(-50%)",
     "width:92%",
+    "max-width:calc(100% - 16px)",
     "display:flex",
     "flex-direction:column",
     "align-items:center",
     "gap:4px",
+    "margin:0",
+    "padding:0",
+    "border:0",
+    "background:transparent",
+    "overflow:visible",
     "pointer-events:none",
     "z-index:2147483647",
     "text-align:center",
   ].join(";");
+
+  if (placement.topLayer) {
+    element.setAttribute("popover", "manual");
+  }
 
   const root = element.attachShadow({ mode: "open" });
   const style = document.createElement("style");
@@ -290,7 +441,6 @@ function createOverlay(container: HTMLElement): void {
     :host { all: initial; }
     .dualsub-slot {
       display: none;
-      white-space: pre-line;
       max-width: 100%;
       box-sizing: border-box;
       padding: 0.1em 0.45em;
@@ -302,8 +452,13 @@ function createOverlay(container: HTMLElement): void {
       line-height: 1.32;
       text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 4px rgba(0, 0, 0, 0.6);
       overflow-wrap: anywhere;
+      white-space: pre-line;
       -webkit-box-decoration-break: clone;
       box-decoration-break: clone;
+      pointer-events: auto;
+      cursor: text;
+      user-select: text;
+      -webkit-user-select: text;
     }
     .dualsub-slot.visible { display: block; }
     .dualsub-slot.primary {
@@ -315,30 +470,153 @@ function createOverlay(container: HTMLElement): void {
       font-weight: 500;
       opacity: 0.96;
     }
+    .dualsub-study {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      box-sizing: border-box;
+      margin-bottom: 3px;
+      padding: 5px 6px 5px 11px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 999px;
+      background: rgba(9, 12, 18, 0.94);
+      color: #eef2f8;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: 12px;
+      line-height: 1;
+      pointer-events: auto;
+      user-select: none;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    }
+    .dualsub-study.visible { display: flex; }
+    .dualsub-study-text {
+      white-space: nowrap;
+      font-weight: 650;
+      letter-spacing: 0.01em;
+    }
+    .dualsub-study-button {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      font: inherit;
+      font-weight: 650;
+      padding: 5px 9px;
+      cursor: pointer;
+    }
+    .dualsub-study-button:hover { background: rgba(255, 255, 255, 0.16); }
+    .dualsub-study-button:focus-visible {
+      outline: 2px solid #7aa2ff;
+      outline-offset: 1px;
+    }
+    .dualsub-study-button[data-copied="true"] {
+      border-color: rgba(99, 209, 158, 0.5);
+      color: #9ef0c7;
+    }
+    .dualsub-study-button.resume {
+      border-color: rgba(122, 162, 255, 0.5);
+      background: rgba(77, 125, 255, 0.28);
+    }
+    .dualsub-study-button.resume:hover { background: rgba(77, 125, 255, 0.42); }
   `;
+
+  const controls = document.createElement("div");
+  controls.className = "dualsub-study";
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", "Playback paused for subtitle study");
+
+  const status = document.createElement("span");
+  status.className = "dualsub-study-text";
+  status.textContent = "Paused for study";
+
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "dualsub-study-button";
+  copy.textContent = "Copy";
+
+  const resume = document.createElement("button");
+  resume.type = "button";
+  resume.className = "dualsub-study-button resume";
+  resume.textContent = "Resume";
+
+  controls.append(status, copy, resume);
 
   const primary = document.createElement("div");
   primary.className = "dualsub-slot primary";
+  primary.title = "Hover to pause playback · select the text to copy it";
   const secondary = document.createElement("div");
   secondary.className = "dualsub-slot secondary";
-  root.append(style, primary, secondary);
+  secondary.title = primary.title;
 
-  container.appendChild(element);
+  const stopOverlayEvent = (event: Event): void => {
+    event.stopPropagation();
+  };
+
+  for (const slot of [primary, secondary]) {
+    slot.addEventListener("mouseenter", pauseForStudy);
+    slot.addEventListener("pointerdown", stopOverlayEvent);
+    slot.addEventListener("click", stopOverlayEvent);
+  }
+  for (const node of [controls, copy, resume]) {
+    node.addEventListener("click", stopOverlayEvent);
+    node.addEventListener("pointerdown", stopOverlayEvent);
+  }
+  copy.addEventListener("click", () => {
+    void copyStudyLines();
+  });
+  resume.addEventListener("click", () => {
+    resumeFromStudy();
+  });
+
+  root.append(style, controls, primary, secondary);
+
+  placement.container.appendChild(element);
   host = element;
   shadow = root;
   primarySlot = primary;
   secondarySlot = secondary;
+  studyBar = controls;
+  studyText = status;
+  copyButton = copy;
 
   applyOverlayStyle();
+
+  if (placement.topLayer) {
+    try {
+      element.showPopover();
+      hostUsesPopover = true;
+    } catch {
+      // Older Chromium or a page style conflict: keep the fixed fallback.
+      hostUsesPopover = false;
+      element.removeAttribute("popover");
+    }
+  }
+
   renderOverlay(true);
 }
 
 function destroyOverlay(): void {
-  host?.remove();
+  if (host) {
+    if (hostUsesPopover) {
+      try {
+        host.hidePopover();
+      } catch {
+        // Already closed or unsupported.
+      }
+    }
+    host.remove();
+  }
   host = null;
+  hostUsesPopover = false;
   shadow = null;
   primarySlot = null;
   secondarySlot = null;
+  studyBar = null;
+  studyText = null;
+  copyButton = null;
+  window.clearTimeout(copyResetTimer);
   lastPrimary = "\u0000";
   lastSecondary = "\u0000";
   renderVersion = -1;
@@ -349,12 +627,20 @@ function attachOverlay(force = false): void {
     destroyOverlay();
     return;
   }
-  const container = findOverlayContainer(videoEl);
-  if (!force && host && host.parentElement === container) {
+  const placement = findOverlayPlacement(videoEl);
+  const stylePosition = host?.style.position;
+  if (
+    !force &&
+    host &&
+    host.isConnected &&
+    host.parentElement === placement.container &&
+    hostUsesPopover === placement.topLayer &&
+    stylePosition === (placement.fixed ? "fixed" : "absolute")
+  ) {
     applyOverlayStyle();
     return;
   }
-  createOverlay(container);
+  createOverlay(placement);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -471,6 +757,7 @@ function ensureVideo(): void {
   }
 
   videoEl = next;
+  studyPaused = false;
   bumpVersion();
   if (!videoEl) {
     destroyOverlay();
@@ -484,7 +771,10 @@ function ensureVideo(): void {
       attachOverlay(true);
       renderOverlay(true);
     });
-    videoEl.addEventListener("play", () => renderOverlay(true));
+    videoEl.addEventListener("play", () => {
+      clearStudyPause();
+      renderOverlay(true);
+    });
   } catch {
     // Some exotic players expose non-standard textTracks.
   }
@@ -495,31 +785,12 @@ function ensureVideo(): void {
 }
 
 function onFullscreenChange(): void {
-  if (!videoEl) return;
-  const fullscreen = document.fullscreenElement;
-
-  // If the <video> itself went fullscreen its fallback children are not
-  // rendered, so promote the nearest player container (which hosts our
-  // overlay) to the fullscreen element instead.
-  if (fullscreen === videoEl && !switchingFullscreen) {
-    const container = findOverlayContainer(videoEl);
-    if (container && container !== videoEl) {
-      switchingFullscreen = true;
-      void document
-        .exitFullscreen()
-        .then(() => container.requestFullscreen())
-        .catch(() => {
-          // Site may forbid switching; leave native fullscreen untouched.
-        })
-        .finally(() => {
-          switchingFullscreen = false;
-        });
-      return;
-    }
-  }
-
+  // Re-home the overlay into the fullscreen subtree. When the video element
+  // itself is fullscreen we use a top-layer popover instead, leaving the
+  // site's own fullscreen session and gesture handling untouched.
   attachOverlay(true);
   applyNativeVisibility();
+  renderOverlay(true);
 }
 
 function queueVideoScan(): void {
@@ -570,13 +841,14 @@ function installDomWatchers(): void {
     (event) => {
       if (event.target instanceof HTMLVideoElement) {
         ensureVideo();
+        if (event.target === videoEl) clearStudyPause();
       }
     },
     true,
   );
 
-  // Safety net for players that replace their <video> without DOM mutations
-  // visible to our subtree filter (e.g. inside shadow roots).
+  // Safety net for players that swap their <video> without a childList
+  // mutation our observer can see.
   window.setInterval(ensureVideo, 4000);
 }
 
@@ -646,8 +918,12 @@ window.__DUALSUB_BRIDGE__ = {
   apply: applyAction,
 };
 
-chrome.runtime.onMessage.addListener(
-  (message: TabMessage, _sender, sendResponse: (response?: unknown) => void) => {
+ext.runtime.onMessage.addListener(
+  (
+    message: TabMessage,
+    _sender: chrome.runtime.MessageSender,
+    sendResponse: (response?: unknown) => void,
+  ) => {
     if (!message || typeof message !== "object" || typeof message.type !== "string") {
       return false;
     }
@@ -657,7 +933,7 @@ chrome.runtime.onMessage.addListener(
   },
 );
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
+ext.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   const settingsChange = changes[SETTINGS_KEY];
   if (settingsChange && settingsChange.newValue !== undefined) {
@@ -681,7 +957,7 @@ function requestReplay(): void {
   }
 }
 
-function boot(): void {
+async function boot(): Promise<void> {
   if ((window as unknown as Record<string, unknown>)[BUILT]) return;
   (window as unknown as Record<string, unknown>)[BUILT] = true;
 
@@ -706,31 +982,36 @@ function boot(): void {
   window.setTimeout(requestReplay, 1000);
   window.setTimeout(requestReplay, 4000);
 
-  chrome.storage.local.get([SETTINGS_KEY, LOCAL_TRACKS_KEY], (result) => {
-    try {
-      if (result[SETTINGS_KEY]) {
-        settings = sanitiseSettings(result[SETTINGS_KEY] as Partial<Settings>);
-      }
-      syncLocalTracks(result[LOCAL_TRACKS_KEY]);
-    } catch {
-      settings = { ...DEFAULT_SETTINGS };
+  try {
+    const result = await ext.storage.local.get([SETTINGS_KEY, LOCAL_TRACKS_KEY]);
+    if (result[SETTINGS_KEY]) {
+      settings = sanitiseSettings(result[SETTINGS_KEY] as Partial<Settings>);
     }
+    syncLocalTracks(result[LOCAL_TRACKS_KEY]);
+  } catch {
+    settings = { ...DEFAULT_SETTINGS };
+  }
 
-    installDomWatchers();
-    ensureVideo();
-    bumpVersion();
+  // Remove a stale host left behind when the extension itself was reloaded.
+  // Any host found before ensureVideo() runs belongs to the previous instance.
+  for (const stale of document.querySelectorAll("#dualsub-overlay-host")) {
+    stale.remove();
+  }
 
-    const loop = (): void => {
-      rafHandle = window.requestAnimationFrame(loop);
-      if (!videoEl) return;
-      if (document.visibilityState === "hidden") return;
-      if (videoEl.currentTime === lastTime && renderVersion === version) return;
-      lastTime = videoEl.currentTime;
-      renderVersion = version;
-      renderOverlay();
-    };
+  installDomWatchers();
+  ensureVideo();
+  bumpVersion();
+
+  const loop = (): void => {
     rafHandle = window.requestAnimationFrame(loop);
-  });
+    if (!videoEl) return;
+    if (document.visibilityState === "hidden") return;
+    if (videoEl.currentTime === lastTime && renderVersion === version) return;
+    lastTime = videoEl.currentTime;
+    renderVersion = version;
+    renderOverlay();
+  };
+  rafHandle = window.requestAnimationFrame(loop);
 }
 
-boot();
+void boot();

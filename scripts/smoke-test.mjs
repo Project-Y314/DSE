@@ -1,8 +1,9 @@
 /**
- * End-to-end smoke test in real Chrome (headless=new):
- *  - loads the unpacked extension
+ * End-to-end smoke test in real Chrome (headless):
+ *  - loads dist/chromium through the CDP Extensions.loadUnpacked command
  *  - serves a page with a positioned <video> and an SRT-like VTT pair
  *  - verifies network capture, parsing, shadow-DOM overlay rendering
+ *  - verifies hover-to-pause/study controls and track offsets
  *  - verifies injection into a cross-origin (127.0.0.1 -> localhost) iframe
  */
 import http from "node:http";
@@ -12,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, "dist");
+const DIST = join(ROOT, "dist", "chromium");
 
 function findChrome() {
   if (process.env.DSE_CHROME) return process.env.DSE_CHROME;
@@ -44,6 +45,7 @@ function findChrome() {
 const CHROME = findChrome();
 const PORT = 8123;
 const DEBUG_PORT = 9333;
+const HEADLESS = process.env.DSE_HEADFUL !== "1";
 
 const VTT_EN = `WEBVTT
 
@@ -343,7 +345,7 @@ let uploadDir;
 
 try {
   if (!existsSync(CHROME)) throw new Error(`Chrome not found at ${CHROME}`);
-  if (!existsSync(join(DIST, "manifest.json"))) throw new Error("dist/manifest.json missing — run npm run build");
+  if (!existsSync(join(DIST, "manifest.json"))) throw new Error("dist/chromium/manifest.json missing — run npm run build");
 
   await new Promise((resolve) => server.listen(PORT, "0.0.0.0", resolve));
 
@@ -351,17 +353,18 @@ try {
   chrome = spawn(
     CHROME,
     [
-      "--headless=new",
+      ...(HEADLESS ? ["--headless=new"] : []),
       "--disable-gpu",
       "--no-first-run",
       "--no-default-browser-check",
       "--enable-logging=stderr",
-      `--disable-extensions-except=${DIST}`,
-      `--load-extension=${DIST}`,
+      // Chrome 137+ ignores --load-extension in branded builds. The CDP
+      // Extensions domain is the supported automation path.
+      "--enable-unsafe-extension-debugging",
       `--remote-debugging-port=${DEBUG_PORT}`,
       `--user-data-dir=${userDataDir}`,
       "--window-size=1200,900",
-      `http://127.0.0.1:${PORT}/`,
+      "about:blank",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -373,6 +376,27 @@ try {
   chrome.stderr.on("data", (chunk) => {
     chromeLog += chunk.toString();
   });
+
+  let version = null;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+      version = await response.json();
+      break;
+    } catch {
+      await delay(300);
+    }
+  }
+  if (!version?.webSocketDebuggerUrl) throw new Error("Chrome DevTools endpoint did not start");
+
+  const browserCdp = new Cdp(version.webSocketDebuggerUrl);
+  await browserCdp.open();
+  const loaded = await browserCdp.send("Extensions.loadUnpacked", { path: DIST });
+  console.log(`Unpacked extension loaded through CDP: ${loaded.id}`);
+  await browserCdp.send("Target.createTarget", {
+    url: `http://127.0.0.1:${PORT}/`,
+  });
+  browserCdp.close();
 
   let pageTargets = [];
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -632,21 +656,96 @@ try {
           top.bridgeContext,
         );
       check("video clock mock installed", (await setTime(12)) === 12);
-      await delay(500);
-      const secondCue = await top.cdp.evaluate(
-        `(function () {
-          const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
-          return {
-            primary: root?.querySelector('.dualsub-slot.primary')?.textContent ?? '',
-            secondary: root?.querySelector('.dualsub-slot.secondary')?.textContent ?? ''
-          };
-        })()`,
-      );
+
+      // Occluded/headless windows throttle requestAnimationFrame to roughly
+      // 1 fps, so poll instead of assuming one frame has run after a delay.
+      const readOverlay = () =>
+        top.cdp.evaluate(
+          `(function () {
+            const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
+            return {
+              primary: root?.querySelector('.dualsub-slot.primary')?.textContent ?? '',
+              secondary: root?.querySelector('.dualsub-slot.secondary')?.textContent ?? ''
+            };
+          })()`,
+        );
+      let secondCue = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        secondCue = await readOverlay();
+        if (
+          secondCue?.primary === "Second English cue" &&
+          secondCue?.secondary === "Segunda frase"
+        ) {
+          break;
+        }
+        await delay(300);
+      }
       check(
         "overlay follows video.currentTime",
         secondCue?.primary === "Second English cue" &&
           secondCue?.secondary === "Segunda frase",
         JSON.stringify(secondCue),
+      );
+
+      // The served video has no media source, so mock the playback state in
+      // the content-script world to exercise the hover-to-pause wiring.
+      const hover = await top.cdp.evaluate(
+        `(function () {
+          window.__dsePaused = true;
+          const video = document.querySelector('video');
+          if (!window.__dsePausedMocked && video) {
+            window.__dsePausedMocked = true;
+            Object.defineProperty(video, 'paused', {
+              configurable: true,
+              get() { return window.__dsePaused; }
+            });
+            video.pause = function () { window.__dsePaused = true; };
+            video.play = function () {
+              window.__dsePaused = false;
+              return Promise.resolve();
+            };
+          }
+
+          const bridge = window.__DUALSUB_BRIDGE__;
+          const root = document.getElementById('dualsub-overlay-host')?.shadowRoot;
+          const slot = root?.querySelector('.dualsub-slot.primary');
+          const dispatchHover = () => {
+            slot?.dispatchEvent(new MouseEvent('mouseenter'));
+          };
+
+          bridge.apply({ type: 'DUALSUB_UPDATE_SETTINGS', settings: { pauseOnHover: false } });
+          window.__dsePaused = false;
+          dispatchHover();
+          const pausedWhenDisabled = window.__dsePaused;
+
+          bridge.apply({ type: 'DUALSUB_UPDATE_SETTINGS', settings: { pauseOnHover: true } });
+          window.__dsePaused = false;
+          dispatchHover();
+          const pausedWhenEnabled = window.__dsePaused;
+          const barVisible = !!root?.querySelector('.dualsub-study.visible');
+
+          root?.querySelector('.dualsub-study-button.resume')?.click();
+          return {
+            pausedWhenDisabled,
+            pausedWhenEnabled,
+            barVisible,
+            resumed: window.__dsePaused === false,
+            barHiddenAfterResume: !root?.querySelector('.dualsub-study.visible')
+          };
+        })()`,
+        top.bridgeContext,
+      );
+      check(
+        "hover pause respects the setting",
+        hover?.pausedWhenDisabled === false && hover?.pausedWhenEnabled === true,
+        JSON.stringify(hover),
+      );
+      check(
+        "study bar offers Copy/Resume and hides after Resume",
+        hover?.barVisible === true &&
+          hover?.resumed === true &&
+          hover?.barHiddenAfterResume === true,
+        JSON.stringify(hover),
       );
 
       // 10.05s is still in cue 2; shifting the primary back by 0.1s must

@@ -23,6 +23,8 @@ export interface StoredTrack extends TrackMeta {
 export interface Settings {
   enabled: boolean;
   hideNative: boolean;
+  /** Pause playback while the pointer rests on a subtitle line. */
+  pauseOnHover: boolean;
   fontSizePx: number;
   textColor: string;
   backgroundOpacity: number;
@@ -42,6 +44,7 @@ export const TRACK_CAPTURED_MESSAGE = "DUALSUB_TRACK_CAPTURED";
 export const DEFAULT_SETTINGS: Settings = {
   enabled: true,
   hideNative: true,
+  pauseOnHover: true,
   fontSizePx: 20,
   textColor: "#ffffff",
   backgroundOpacity: 0.55,
@@ -100,6 +103,7 @@ export function sanitiseSettings(input: Partial<Settings>): Settings {
   return {
     enabled: Boolean(merged.enabled),
     hideNative: Boolean(merged.hideNative),
+    pauseOnHover: Boolean(merged.pauseOnHover),
     fontSizePx: clamp(
       roundToStep(Number(merged.fontSizePx), SETTINGS_LIMITS.fontSizePx.step),
       SETTINGS_LIMITS.fontSizePx.min,

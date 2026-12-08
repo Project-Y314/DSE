@@ -1,8 +1,11 @@
 # Dependencies
 node_modules/
 
-# Build output (load dist/ in Chrome, but do not commit it)
+# Build output (load dist/chromium or dist/firefox; do not commit it)
 dist/
+
+# Store ZIPs produced by `npm run package`
+release/
 
 # Local Chrome for Testing download used by scripts/smoke-test.mjs
 .chrome-test/

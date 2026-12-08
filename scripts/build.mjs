@@ -1,9 +1,12 @@
 /**
- * Production build:
+ * Production build for both extension stores:
  *  1. Clean dist/
- *  2. Run Vite once per IIFE target (content scripts cannot be ES modules)
- *  3. Copy static extension assets
- *  4. Generate PNG icons without any binary dependencies
+ *  2. Build inject/content/popup IIFE bundles once per browser target
+ *  3. Copy the matching MV3 manifest, popup assets and PNG icons
+ *
+ * Outputs:
+ *   dist/chromium  → load in chrome://extensions or upload the ZIP
+ *   dist/firefox   → load as a temporary add-on in about:debugging
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, copyFileSync, writeFileSync } from "node:fs";
@@ -12,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const dist = join(root, "dist");
+const distRoot = join(root, "dist");
 const viteBin = join(root, "node_modules", "vite", "bin", "vite.js");
 
 if (!existsSync(viteBin)) {
@@ -20,28 +23,40 @@ if (!existsSync(viteBin)) {
   process.exit(1);
 }
 
-rmSync(dist, { recursive: true, force: true });
-mkdirSync(dist, { recursive: true });
+rmSync(distRoot, { recursive: true, force: true });
+mkdirSync(distRoot, { recursive: true });
 
+const browsers = ["chromium", "firefox"];
 const targets = ["inject", "content", "popup"];
-for (const target of targets) {
-  console.log(`\n▶ Building ${target}.js …`);
-  execFileSync(process.execPath, [viteBin, "build"], {
-    cwd: root,
-    stdio: "inherit",
-    env: { ...process.env, BUILD_TARGET: target },
-  });
+
+for (const browser of browsers) {
+  const outDir = join(distRoot, browser);
+  mkdirSync(outDir, { recursive: true });
+
+  for (const target of targets) {
+    console.log(`\n▶ [${browser}] Building ${target}.js …`);
+    execFileSync(process.execPath, [viteBin, "build"], {
+      cwd: root,
+      stdio: "inherit",
+      env: { ...process.env, BUILD_TARGET: target, BUILD_BROWSER: browser },
+    });
+  }
+
+  console.log(`\n▶ [${browser}] Copying extension assets …`);
+  mkdirSync(join(outDir, "popup"), { recursive: true });
+  mkdirSync(join(outDir, "icons"), { recursive: true });
+  copyFileSync(
+    join(root, browser === "firefox" ? "manifest.firefox.json" : "manifest.json"),
+    join(outDir, "manifest.json"),
+  );
+  copyFileSync(join(root, "src", "popup", "popup.html"), join(outDir, "popup", "popup.html"));
+  copyFileSync(join(root, "src", "popup", "popup.css"), join(outDir, "popup", "popup.css"));
+
+  console.log(`✅ [${browser}] bundles and assets copied: ${outDir}`);
 }
 
-console.log("\n▶ Copying extension assets …");
-mkdirSync(join(dist, "popup"), { recursive: true });
-mkdirSync(join(dist, "icons"), { recursive: true });
-copyFileSync(join(root, "manifest.json"), join(dist, "manifest.json"));
-copyFileSync(join(root, "src", "popup", "popup.html"), join(dist, "popup", "popup.html"));
-copyFileSync(join(root, "src", "popup", "popup.css"), join(dist, "popup", "popup.css"));
-
 /* -------------------------------------------------------------------------- */
-/* Minimal deterministic PNG writer (no native deps)                          */
+/* Minimal deterministic PNG writer (no native dependencies)                  */
 /* -------------------------------------------------------------------------- */
 
 const CRC_TABLE = new Uint32Array(256);
@@ -122,8 +137,12 @@ function makeIconPng(size) {
   ]);
 }
 
-for (const size of [16, 48, 128]) {
-  writeFileSync(join(dist, "icons", `icon${size}.png`), makeIconPng(size));
+for (const browser of browsers) {
+  const iconDir = join(distRoot, browser, "icons");
+  mkdirSync(iconDir, { recursive: true });
+  for (const size of [16, 48, 128]) {
+    writeFileSync(join(iconDir, `icon${size}.png`), makeIconPng(size));
+  }
 }
 
-console.log("\n✅ Build complete. Load the dist/ folder via chrome://extensions (Developer mode).");
+console.log("\n✅ Both store builds are ready in dist/chromium and dist/firefox.");

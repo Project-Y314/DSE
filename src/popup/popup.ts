@@ -5,6 +5,7 @@
  * chrome.scripting.executeScript, aggregates captured tracks, and broadcasts
  * setting/track changes to all frames with chrome.tabs.sendMessage.
  */
+import { ext } from "../ext";
 import { parseSubtitles, type Cue } from "../parsers/subtitleParser";
 import {
   DEFAULT_SETTINGS,
@@ -36,10 +37,14 @@ const els = {
   trackCount: byId<HTMLSpanElement>("track-count"),
   primarySelect: byId<HTMLSelectElement>("primary-select"),
   secondarySelect: byId<HTMLSelectElement>("secondary-select"),
+  trackList: byId<HTMLUListElement>("track-list"),
   enabled: byId<HTMLInputElement>("enabled"),
   hideNative: byId<HTMLInputElement>("hide-native"),
+  pauseOnHover: byId<HTMLInputElement>("pause-on-hover"),
   primaryOffsetValue: byId<HTMLOutputElement>("primary-offset-value"),
   secondaryOffsetValue: byId<HTMLOutputElement>("secondary-offset-value"),
+  primaryOffset: byId<HTMLInputElement>("primary-offset"),
+  secondaryOffset: byId<HTMLInputElement>("secondary-offset"),
   primaryOffsetDown: byId<HTMLButtonElement>("primary-offset-down"),
   primaryOffsetUp: byId<HTMLButtonElement>("primary-offset-up"),
   secondaryOffsetDown: byId<HTMLButtonElement>("secondary-offset-down"),
@@ -79,6 +84,13 @@ let pendingPatch: Partial<Settings> = {};
 let commitTimer: number | undefined;
 let refreshTimer: number | undefined;
 let uploadTarget: UploadTarget = "primary";
+
+// chrome.storage.local is 10 MB by default when unlimitedStorage is not
+// requested. Keep enough headroom for settings and the active file while
+// pruning older uploads automatically.
+const MAX_LOCAL_FILE_BYTES = 3 * 1024 * 1024;
+const MAX_STORED_LOCAL_TRACKS = 4;
+const MAX_STORED_LOCAL_BYTES = 7 * 1024 * 1024;
 
 /* -------------------------------------------------------------------------- */
 /* Formatting helpers                                                         */
@@ -145,12 +157,8 @@ function setStatus(
 /* Storage & messaging                                                        */
 /* -------------------------------------------------------------------------- */
 
-function storageGet(keys: string[]): Promise<Record<string, unknown>> {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(keys, (items) => {
-      resolve(items as Record<string, unknown>);
-    });
-  });
+async function storageGet(keys: string[]): Promise<Record<string, unknown>> {
+  return (await ext.storage.local.get(keys)) as Record<string, unknown>;
 }
 
 async function loadSettings(): Promise<Settings> {
@@ -159,11 +167,11 @@ async function loadSettings(): Promise<Settings> {
 }
 
 async function persistSettings(settings: Settings): Promise<void> {
-  await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+  await ext.storage.local.set({ [SETTINGS_KEY]: settings });
 }
 
 async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tabs = await ext.tabs.query({ active: true, currentWindow: true });
   return tabs[0] ?? null;
 }
 
@@ -185,7 +193,7 @@ async function queryFrames(tabId: number): Promise<SnapshotResult[]> {
   const execute = (
     allFrames: boolean,
   ): Promise<chrome.scripting.InjectionResult<unknown>[]> =>
-    chrome.scripting.executeScript({
+    ext.scripting.executeScript({
       target: allFrames ? { tabId, allFrames: true } : { tabId },
       func: pageSnapshot,
     });
@@ -206,7 +214,7 @@ async function queryFrames(tabId: number): Promise<SnapshotResult[]> {
 async function broadcast(action: TabMessage): Promise<void> {
   if (activeTabId === null) return;
   try {
-    await chrome.tabs.sendMessage(activeTabId, action);
+    await ext.tabs.sendMessage(activeTabId, action);
   } catch {
     // No content script in the tab (yet); persisted state will apply on load.
   }
@@ -220,6 +228,7 @@ function updateControls(): void {
   const settings = currentSettings;
   els.enabled.checked = settings.enabled;
   els.hideNative.checked = settings.hideNative;
+  els.pauseOnHover.checked = settings.pauseOnHover;
   els.fontSize.value = String(settings.fontSizePx);
   els.fontSizeValue.textContent = `${settings.fontSizePx}px`;
   els.textColor.value = settings.textColor;
@@ -227,6 +236,8 @@ function updateControls(): void {
   els.bgOpacityValue.textContent = `${Math.round(settings.backgroundOpacity * 100)}%`;
   els.bottomOffset.value = String(settings.bottomOffsetPx);
   els.bottomOffsetValue.textContent = `${settings.bottomOffsetPx}px`;
+  els.primaryOffset.value = String(settings.primaryOffset);
+  els.secondaryOffset.value = String(settings.secondaryOffset);
   els.primaryOffsetValue.textContent = formatOffset(settings.primaryOffset);
   els.secondaryOffsetValue.textContent = formatOffset(settings.secondaryOffset);
 }
@@ -251,10 +262,57 @@ function renderTrackSelect(
   select.value = selectedId && aggregated.has(selectedId) ? selectedId : "";
 }
 
+function sourceLabel(source: TrackMeta["source"]): string {
+  if (source === "local") return "local file";
+  if (source === "track") return "<track> element";
+  return "network";
+}
+
+function renderTrackList(): void {
+  const entries = [...aggregated.values()].sort((a, b) => {
+    const left = `${a.meta.lang} ${a.meta.label}`.toLowerCase();
+    const right = `${b.meta.lang} ${b.meta.label}`.toLowerCase();
+    return left.localeCompare(right);
+  });
+
+  els.trackList.replaceChildren();
+  if (entries.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "track-empty";
+    empty.textContent = "No tracks detected yet. Start the video and turn on the site's captions.";
+    els.trackList.append(empty);
+    return;
+  }
+
+  for (const entry of entries) {
+    const meta = entry.meta;
+    const item = document.createElement("li");
+    item.className = "track-item";
+
+    const title = document.createElement("strong");
+    title.className = "track-title";
+    const language = prettyLanguage(meta.lang);
+    title.textContent = language ? `${language} — ${meta.label}` : meta.label;
+
+    const detail = document.createElement("span");
+    detail.className = "track-meta";
+    const frameCount = entry.frameIds.length;
+    detail.textContent = [
+      `${meta.cueCount} cues`,
+      sourceLabel(meta.source),
+      frameCount > 1 ? `${frameCount} frames` : "1 frame",
+    ].join(" · ");
+
+    item.append(title, detail);
+    els.trackList.append(item);
+  }
+}
+
 function renderTracks(): void {
   els.trackCount.textContent = String(aggregated.size);
   renderTrackSelect(els.primarySelect, currentSettings.primaryTrackId);
   renderTrackSelect(els.secondarySelect, currentSettings.secondaryTrackId);
+  renderTrackList();
 }
 
 function updateSummary(results: SnapshotResult[]): void {
@@ -413,6 +471,13 @@ function contentTypeForFile(name: string): string {
 }
 
 async function handleFile(file: File): Promise<void> {
+  if (file.size > MAX_LOCAL_FILE_BYTES) {
+    setStatus(
+      `That file is ${(file.size / 1024 / 1024).toFixed(1)} MB. Local uploads are limited to 3 MB.`,
+      "error",
+    );
+    return;
+  }
   setStatus(`Parsing ${file.name}…`);
 
   let raw = "";
@@ -450,10 +515,24 @@ async function handleFile(file: File): Promise<void> {
     ? (items[LOCAL_TRACKS_KEY] as StoredTrack[])
     : [];
   const next = existing.filter((track) => track && track.id !== id).concat(stored);
+
+  // Keep the newest uploads and stay comfortably below the 10 MB quota.
+  // JSON size is measured in UTF-8 bytes, not JavaScript string length.
+  const encodedSize = (): number =>
+    new TextEncoder().encode(JSON.stringify(next)).length;
+  while (next.length > MAX_STORED_LOCAL_TRACKS) next.shift();
+  while (next.length > 1 && encodedSize() > MAX_STORED_LOCAL_BYTES) {
+    next.shift();
+  }
+
   try {
-    await chrome.storage.local.set({ [LOCAL_TRACKS_KEY]: next });
+    await ext.storage.local.set({ [LOCAL_TRACKS_KEY]: next });
   } catch {
-    // Content still receives the track through the broadcast below.
+    setStatus(
+      "The subtitle was parsed, but browser storage is full. Remove a local track and try again.",
+      "error",
+    );
+    return;
   }
 
   await broadcast({ type: "DUALSUB_ADD_LOCAL_TRACK", track: stored });
@@ -494,6 +573,9 @@ els.enabled.addEventListener("change", () => {
 els.hideNative.addEventListener("change", () => {
   void commitSettings({ hideNative: els.hideNative.checked });
 });
+els.pauseOnHover.addEventListener("change", () => {
+  void commitSettings({ pauseOnHover: els.pauseOnHover.checked });
+});
 els.primarySelect.addEventListener("change", () => {
   void updateTrackSelection();
 });
@@ -516,6 +598,14 @@ els.fontSize.addEventListener("change", () => void flushPatch());
 els.bgOpacity.addEventListener("change", () => void flushPatch());
 els.bottomOffset.addEventListener("change", () => void flushPatch());
 els.textColor.addEventListener("change", () => void flushPatch());
+els.primaryOffset.addEventListener("input", () => {
+  schedulePatch({ primaryOffset: Number(els.primaryOffset.value) });
+});
+els.secondaryOffset.addEventListener("input", () => {
+  schedulePatch({ secondaryOffset: Number(els.secondaryOffset.value) });
+});
+els.primaryOffset.addEventListener("change", () => void flushPatch());
+els.secondaryOffset.addEventListener("change", () => void flushPatch());
 
 els.primaryOffsetDown.addEventListener("click", () => nudgeOffset("primary", -0.1));
 els.primaryOffsetUp.addEventListener("click", () => nudgeOffset("primary", 0.1));
@@ -529,7 +619,7 @@ els.fileInput.addEventListener("change", () => {
   if (file) void handleFile(file);
 });
 
-chrome.runtime.onMessage.addListener((message: unknown) => {
+ext.runtime.onMessage.addListener((message: unknown) => {
   const typed = message as { type?: string } | null;
   if (!typed || typed.type !== TRACKS_UPDATED_MESSAGE) return;
   window.clearTimeout(refreshTimer);

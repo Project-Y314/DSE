@@ -153,6 +153,9 @@ function shouldCapture(url: string, contentType: string): boolean {
 /* -------------------------------------------------------------------------- */
 
 const MAX_BUFFER = 200;
+// Subtitle payloads are text; anything this large is either not subtitles or
+// an attempt to exhaust the renderer. Local uploads are capped at 3 MB.
+const MAX_CAPTURE_CHARS = 6 * 1024 * 1024;
 const buffer: CapturedTrackMessage[] = [];
 const seen = new Set<string>();
 
@@ -168,7 +171,7 @@ function publish(
   source: CapturedTrackMessage["source"] = "network",
   headerLang = "",
 ): void {
-  if (!rawText.trim()) return;
+  if (!rawText.trim() || rawText.length > MAX_CAPTURE_CHARS) return;
   const langGuess = guessLanguage(url, label) || normaliseLanguage(headerLang);
   const message: CapturedTrackMessage = {
     type: TRACK_CAPTURED_MESSAGE,

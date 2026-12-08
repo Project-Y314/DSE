@@ -72,8 +72,12 @@ export function stripFormatting(input: string): string {
   return decodeEntities(withBreaks);
 }
 
-/** Parse `hh:mm:ss.mmm`, `mm:ss.mmm`, `ss`, `1.5s`, `1500ms` or `hh:mm:ss:ff`. */
-export function parseTimecode(raw: string, frameRate = 25): number {
+/**
+ * Parse `hh:mm:ss.mmm`, `mm:ss.mmm`, `ss`, `1.5s`, `1500ms`, `1500t` or
+ * `hh:mm:ss:ff`. TTML documents can override the frame and tick rates; the
+ * defaults match the TTML specification.
+ */
+export function parseTimecode(raw: string, frameRate = 25, tickRate = 1): number {
   const value = raw.trim().replace(",", ".");
   if (!value) return NaN;
 
@@ -90,7 +94,7 @@ export function parseTimecode(raw: string, frameRate = 25): number {
       case "f":
         return amount / frameRate;
       case "t":
-        return amount; // ticks are treated as seconds only as a last resort
+        return amount / tickRate;
       case "s":
       default:
         return amount;
@@ -285,10 +289,14 @@ export function parseSRT(input: string): Cue[] {
 function extractXmlText(node: Element): string {
   let output = "";
   const walk = (parent: Node): void => {
-    parent.childNodes.forEach((child) => {
-      if (child.nodeType === Node.TEXT_NODE) {
+    // Indexed traversal works with both the browser NodeList and the XML
+    // implementation used by the Node test harness.
+    for (let i = 0; i < parent.childNodes.length; i++) {
+      const child = parent.childNodes.item(i);
+      if (!child) continue;
+      if (child.nodeType === 3) {
         output += child.nodeValue ?? "";
-      } else if (child.nodeType === Node.ELEMENT_NODE) {
+      } else if (child.nodeType === 1) {
         const element = child as Element;
         const name = element.localName?.toLowerCase() ?? element.tagName.toLowerCase();
         if (name === "br") {
@@ -298,16 +306,57 @@ function extractXmlText(node: Element): string {
           if (name === "p" || name === "div") output += "\n";
         }
       }
-    });
+    }
   };
   walk(node);
   return output;
+}
+
+interface TimingRates {
+  frameRate: number;
+  tickRate: number;
+}
+
+function readTimingRates(doc: Document): TimingRates {
+  const root = doc.documentElement;
+  const parameter = (name: string): string => {
+    const qualified = root.getAttribute(`ttp:${name}`);
+    if (qualified !== null) return qualified;
+    try {
+      return root.getAttributeNS("http://www.w3.org/ns/ttml#parameter", name) ?? "";
+    } catch {
+      return "";
+    }
+  };
+  const positive = (raw: string, fallback: number): number => {
+    const value = Number.parseFloat(raw);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+  };
+
+  const subFrameRate = positive(parameter("subFrameRate"), 1);
+  let frameRate = positive(parameter("frameRate"), 25);
+
+  // frameRateMultiplier is two integers: numerator and denominator.
+  const multiplier = parameter("frameRateMultiplier").trim().split(/\s+/);
+  if (multiplier.length === 2) {
+    const numerator = Number(multiplier[0]);
+    const denominator = Number(multiplier[1]);
+    if (Number.isFinite(numerator) && Number.isFinite(denominator) && denominator > 0) {
+      frameRate *= numerator / denominator;
+    }
+  }
+
+  return {
+    frameRate,
+    tickRate: positive(parameter("tickRate"), frameRate * subFrameRate),
+  };
 }
 
 export function parseTTML(input: string): Cue[] {
   const text = input.replace(/^\uFEFF/, "");
   const doc = new DOMParser().parseFromString(text, "application/xml");
   if (doc.getElementsByTagName("parsererror").length > 0) return [];
+  const rates = readTimingRates(doc);
 
   const elements: Element[] = [];
   // TTML uses <p>; YouTube srv1 XML uses <text start dur>.
@@ -321,23 +370,35 @@ export function parseTTML(input: string): Cue[] {
 
   const cues: Cue[] = [];
   for (const element of elements) {
-    const beginRaw =
-      element.getAttribute("begin") ??
-      element.getAttribute("start") ??
-      element.getAttribute("t");
-    if (!beginRaw) continue;
+    let start = NaN;
+    let end = NaN;
 
-    const start = parseTimecode(beginRaw);
-    if (!Number.isFinite(start)) continue;
-
-    const endRaw = element.getAttribute("end") ?? element.getAttribute("stop");
-    const durRaw = element.getAttribute("dur");
-    let end = endRaw ? parseTimecode(endRaw) : NaN;
-    if (!Number.isFinite(end)) {
-      const dur = durRaw ? parseTimecode(durRaw) : NaN;
-      end = start + (Number.isFinite(dur) && dur > 0 ? dur : 2);
+    // YouTube srv3 uses <p t="123000" d="2000"> with millisecond values.
+    const ytStart = element.getAttribute("t");
+    if (ytStart !== null) {
+      start = Number(ytStart) / 1000;
+      const ytDuration = Number(element.getAttribute("d"));
+      end = start + (Number.isFinite(ytDuration) && ytDuration > 0 ? ytDuration / 1000 : 2);
+    } else {
+      // TTML/DFXP uses begin/end in clock or offset time. YouTube srv1
+      // uses start/dur in seconds.
+      const beginRaw = element.getAttribute("begin") ?? element.getAttribute("start");
+      if (!beginRaw) continue;
+      start = parseTimecode(beginRaw, rates.frameRate, rates.tickRate);
+      const endRaw = element.getAttribute("end") ?? element.getAttribute("stop");
+      end = endRaw ? parseTimecode(endRaw, rates.frameRate, rates.tickRate) : NaN;
+      if (!Number.isFinite(end)) {
+        const dur = parseTimecode(
+          element.getAttribute("dur") ?? "",
+          rates.frameRate,
+          rates.tickRate,
+        );
+        end = start + (Number.isFinite(dur) && dur > 0 ? dur : 2);
+      }
     }
-    if (end < start) end = start + 2;
+
+    if (!Number.isFinite(start)) continue;
+    if (!Number.isFinite(end) || end < start) end = start + 2;
 
     const cueText = stripFormatting(extractXmlText(element));
     if (cueText) cues.push({ start, end, text: cueText });
